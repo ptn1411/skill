@@ -49,6 +49,7 @@ skills_to_link = [
     ("antigravity-kit/pentest-script-generator", "pentest-script-generator"), # Pentest script generator skill
     ("android-apk-pentester", "android-apk-pentester"),
     ("anti-debugging-techniques", "anti-debugging-techniques"),
+    ("api-security-tester", "api-security-tester"),
     ("binary-identifier", "binary-identifier"),
     ("binary-patcher", "binary-patcher"),
     ("binary-protection-bypass", "binary-protection-bypass"),
@@ -81,6 +82,7 @@ skills_to_link = [
     ("tauri-unpacker", "tauri-unpacker"),
     ("vm-and-bytecode-reverse", "vm-and-bytecode-reverse"),
     ("vulnerability-lookup", "vulnerability-lookup"),
+    ("windows-disk-cleanup", "windows-disk-cleanup"),
     ("writerpro-pentest", "writerpro-pentest"),
 ]
 

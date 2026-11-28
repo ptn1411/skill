@@ -1,0 +1,4 @@
+interface:
+  display_name: "API, JWT & GraphQL Security Tester"
+  short_description: "Authorized REST, GraphQL, OpenAPI/Swagger, and JWT security testing."
+  default_prompt: "Run authorized API, OpenAPI, GraphQL, and JWT security checks using api-security-tester."

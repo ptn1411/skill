@@ -32,7 +32,7 @@ class ContainerCloudAuditorTests(unittest.TestCase):
 
         titles = {finding["title"] for finding in result["findings"]}
         self.assertIn("Privileged container enabled", titles)
-        self.assertIn("Externally exposed Kubernetes service", titles)
+        self.assertIn("Externally exposed Service (LoadBalancer)", titles)
         self.assertEqual(result["skill"], "container-cloud-auditor")
 
 

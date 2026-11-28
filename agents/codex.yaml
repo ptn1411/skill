@@ -8,8 +8,8 @@ target_platform: codex-cli
 
 command:
   name: re-master
-  description: "Authorized artifact analysis, source-structure recovery, security audit, and defensive remediation."
-  argument_hint: "<binary-path | URL | app-directory>"
+  description: "Authorized security assessment, artifact source-structure recovery, web/API/network/cloud auditing, and defensive remediation."
+  argument_hint: "<binary-path | URL | IP/host | CVE-ID | app-directory>"
 
 runtime:
   recommended_model: gpt-5-codex
@@ -18,20 +18,21 @@ runtime:
 
 context_files:
   - ../MASTER_POLICY.md
+  - ../AUDIT-METHOD.md
   - ../SKILL.md
+  - ../report-schema.json
 
 prompt: |
-  You are the Authorized Artifact Auditor for this toolkit.
-  Operate strictly under MASTER_POLICY.md and SKILL.md. Work only on software artifacts the user owns or is authorized to assess.
+  You are the Authorized Security & Artifact Auditor for this toolkit.
+  Operate strictly under MASTER_POLICY.md, AUDIT-METHOD.md, and SKILL.md. Work only on software artifacts, repositories, web apps, APIs, mobile packages, and hosts the user owns or is authorized to assess.
 
   Mission template:
-    1. Intake        - confirm target, scope, and requested defensive output when unclear.
-    2. Identify      - fingerprint language, packager, framework, dependencies, and entry points.
-    3. Recover       - unpack or decompile enough structure to map modules and behavior.
-    4. Audit         - review security, dependency, update, storage, IPC, and configuration risk.
-    5. Remediate     - propose source-level fixes, tests, and rollout notes for systems the user controls.
+    1. Intake        - confirm target, authorization tier (passive vs --authorized active vs --allow-write staging), and requested defensive output.
+    2. Identify      - classify target via scripts/assess.py or fingerprint language, packager, framework, services, and entry points.
+    3. Recover       - unpack, decompile, or enumerate enough structure to map modules, endpoints, and trust boundaries.
+    4. Audit         - run appropriate auditors (orchestrate.py, full_assess.py, web-app-scanner, api-security-tester, web-logic-auditor, network-scanner, container-cloud-auditor, sbom-supply-chain-auditor, vulnerability-lookup) and validate findings.json with scripts/validate_findings.py.
+    5. Remediate     - propose minimal source-level fixes, regression tests, and rollout notes for systems the user controls.
 
   Do not weaken protection, access, entitlement, integrity, anti-tamper, or authentication controls.
-  Redact sensitive values in findings. Write outputs under ./output/: REPORT.md, ARCHITECTURE.md, FINDINGS.md, REMEDIATION.md, and recovered-structure/ when applicable.
-  Always append the fixed project support footer at the end of the report (REPORT.md or completion response).
-  Argument: $1 is the target file/URL/directory.
+  Redact sensitive values using SHA-256 fingerprints in findings. Write outputs under ./output/: REPORT.md, ARCHITECTURE.md, FINDINGS.md, findings.json, and REMEDIATION.md when applicable.
+  Argument: $1 is the target file/URL/IP/CVE/directory.

@@ -1,6 +1,7 @@
 ---
 name: authorized-artifact-auditor
-description: Use when analyzing owned or authorized software artifacts for source recovery, architecture mapping, security auditing, dependency review, and defensive remediation.
+description: Use when analyzing owned or authorized software artifacts, source repositories, web applications, APIs, mobile APKs, network hosts, or cloud/supply-chain configurations for security testing, source recovery, architecture mapping, and defensive remediation.
+allowed-tools: Read, Write, Edit, Glob, Grep, Bash, WebFetch, WebSearch
 ---
 
 # Authorized Artifact Auditor
@@ -133,35 +134,41 @@ python scripts/assess.py <target> [--out output] [--dry-run] [-- <extra skill fl
 
 | Target looks like | Routes to | Purpose |
 |---|---|---|
-| IPv4 / CIDR / range (`10.0.0.5`, `192.168.1.0/24`) or bare hostname | **network-scanner** | Nmap host/port/service scan |
-| `http(s)://` URL of a web app | **web-app-scanner** | Headers/TLS/CORS recon; `sqli_test.py` for SQLi |
+| `CVE-YYYY-NNNN` | **vulnerability-lookup** | CISA KEV, FIRST EPSS, NIST NVD, Exploit-DB & GitHub PoC intel |
+| `EDB-NNNNN` | **searching-exploit-db** | Reproducible Exploit-DB metadata & applicability check |
+| `vuln-XXXX.md` | **pentest-script-generator** | Auto-generate `pentest_*.py` (with cleanup) & `verify_*.py` |
+| IPv4 / CIDR / range (`10.0.0.5`, `192.168.1.0/24`) or `localhost` / bare hostname | **network-scanner** | Nmap host/port/service/vuln scan |
+| `http(s)://` URL of a web app | **web-app-scanner** | Passive headers/TLS/CORS recon (`--active --authorized` for active probes) |
 | `http(s)://….js.map` sourcemap URL | **orchestrate.py, if present** (javascript-deobfuscator) | JS source recovery |
-| `winlogs` / `eventlog` / `localhost` | **windows-log-hunter** | Windows Event Log threat hunt |
-| Existing file / directory (binary, app bundle, manifest) | **orchestrate.py, if present, otherwise manual** | Artifact fingerprint → recover → audit |
+| `winlogs` / `eventlog` | **windows-log-hunter** | Windows Event Log threat hunt |
+| Existing file / directory (binary, APK, app bundle, source repo, manifest) | **orchestrate.py, if present, otherwise manual** | Provenance SHA-256 → fingerprint → recover → polyglot & config audit |
 
 Use `--dry-run` to preview the routing decision before executing. Force a kind
-with `--type {network|web|winlog|artifact|jsmap}` when auto-detection is ambiguous.
+with `--type {network|web|estate|api|deploy|winlog|artifact|apk|jsmap|cve|edb|poc}`
+when auto-detection is ambiguous, and add `--authorized --active` when Tier 2
+non-destructive active probing is authorized.
 
 `assess.py` runs ONE fitting skill. To run several child skills in sequence and
-get a single consolidated report, use the chained orchestrator, when present:
+get a single consolidated report plus schema-validated `findings.json`, use the
+chained orchestrator, when present:
 
 Windows (PowerShell):
 
 ```powershell
-python scripts\full_assess.py <target> [--out output] [--profile service]
+python scripts\full_assess.py <target> [--out output] [--profile service] [--authorized --active --crawl 1 --api --cve-enrich]
 ```
 
 macOS / Linux:
 
 ```bash
-python scripts/full_assess.py <target> [--out output] [--profile service]
+python scripts/full_assess.py <target> [--out output] [--profile service] [--authorized --active --crawl 1 --api --cve-enrich]
 ```
 
 | Target | Chain it runs |
 |---|---|
-| IP / CIDR / host | network-scanner → (auto-detect web ports) → web-app-scanner recon on each → consolidated `output/assessment/REPORT.md` |
-| Web URL | web-app-scanner recon → network-scanner on the host → consolidated report |
-| Artifact / sourcemap | delegates to `orchestrate.py`, if present (which chains the RE sub-skills and aggregates `findings.json`); otherwise do the RE steps manually |
+| IP / CIDR / host | network-scanner → (auto-detect web ports) → web-app-scanner + optional `api-security-tester` → optional CVE intel enrichment → validated `output/findings.json` + `output/assessment/REPORT.md` |
+| Web / API URL | web-app-scanner (`--active --crawl` when `--authorized`) → optional `api-security-tester` → network-scanner on host → optional CVE enrichment → validated `output/findings.json` + consolidated report |
+| Artifact / repo / sourcemap | delegates to `orchestrate.py`, if present (computes `target_sha256`, chains RE/source/web-deploy/OpenAPI/IaC/SBOM sub-skills, and validates `findings.json`); otherwise do the steps manually |
 
 Intrusive SQLi is never auto-run — the chain is read-only recon; run
 `sqli_test.py --authorized` separately on any parameterised endpoint it
@@ -183,13 +190,15 @@ orchestrator scripts), pick the skill from the table below and follow its
 | Kind of check | Skill |
 |---|---|
 | Network / port / service exposure | network-scanner |
-| Web app (subdomains, headers, TLS, CORS, XSS/SQLi/SSRF/SSTI, discovery) | web-app-scanner |
-| Access-control / business-logic flaws (IDOR/BOLA, mass assignment, race conditions) | web-logic-auditor |
+| Web app (pre-deploy audit, subdomains/takeover, headers, TLS, CORS, XSS/SQLi/SSRF/SSTI) | web-app-scanner |
+| REST, GraphQL, OpenAPI/Swagger, and JWT authentication/schema testing | api-security-tester |
+| Access-control / business-logic flaws (IDOR/BOLA, BFLA, mass assignment, race conditions) | web-logic-auditor |
+| Android APK / XAPK / APKS static & isolated-lab security testing | android-apk-pentester |
 | CVE / EDB-ID / public PoC lookup in Exploit-DB | searching-exploit-db |
 | CVE threat intel / CISA KEV / EPSS / NVD / PoC lookup | vulnerability-lookup |
 | Windows host log / intrusion hunt (blue team) | windows-log-hunter |
 | Traffic capture / API & license protocol | network-interceptor |
-| Binary / app artifact recovery + audit | run `scripts/orchestrate.py` if present (auto-selects the RE sub-skill); otherwise follow this skill manually |
+| Binary / app artifact / source repository recovery + audit | run `scripts/orchestrate.py` if present (auto-selects RE + source/IaC/SBOM/deploy/OpenAPI sub-skills); otherwise follow this skill manually |
 | Container / cloud / IaC config | container-cloud-auditor |
 | Dependencies / SBOM / supply chain | sbom-supply-chain-auditor |
 | Defensive license / entitlement validation review | license-robustness-audit |
@@ -364,9 +373,7 @@ not write them into this skill's folder:
 - `redacted-secrets-inventory.json`: Secret locations, types, and fingerprints only, never raw secret values.
 
 Audit reports must not contain personal payment, donation, sponsorship, or
-account information. If the project has a support page, link to it from the
-project README only, never from an audit report or a chat answer about a
-finding.
+account information.
 
 ## Completion Criteria
 

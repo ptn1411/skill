@@ -1,29 +1,26 @@
 #!/usr/bin/env python3
 """
-orchestrate.py - Authorized artifact auditor runtime.
+orchestrate.py - Authorized artifact & source repository auditor runtime.
 
-Chains the toolkit's inspection sub-skills on an authorized target:
+Chains the toolkit's inspection and security auditing sub-skills on an authorized target:
 
-    Phase 1 (Recon)   binary-identifier
-    Phase 2 (Recover) electron-builder-unpacker | nuitka-decryptor | javascript-deobfuscator
-    Phase 3 (Audit)   electron-app-analyzer + dependency/configuration auditors
-    Phase 4 (Report)  write findings, artifacts, and remediation notes
+    Phase 1 (Recon)   SHA-256 provenance + binary-identifier
+    Phase 2 (Recover) electron-builder-unpacker | nuitka-decryptor | ida-nuitka-reconstructor |
+                      dotnet-decompiler | pyinstaller-unpacker | rust/tauri | java | android | js
+    Phase 3 (Audit)   electron-app-analyzer + secrets-scan + license-robustness-audit +
+                      web deploy_audit + OpenAPI api-security-tester +
+                      container-cloud-auditor + sbom-supply-chain-auditor + dynamic offline evidence
+    Phase 4 (Report)  aggregate & schema-validate findings.json, write REPORT.md & mission.json
 
 Usage (cross-platform):
     python scripts/orchestrate.py <target> [--out DIR]
     python scripts/orchestrate.py --help
-
-Examples:
-    # Auto recon + recover + audit on an Electron app folder
-    python scripts/orchestrate.py "C:/Program Files/MyApp"
-
-    # Sourcemap recovery for a JS bundle URL
-    python scripts/orchestrate.py https://example.com/assets/index.js.map
 """
 
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import shutil
 import subprocess
@@ -34,12 +31,24 @@ from pathlib import Path
 from typing import Optional
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-import findings_aggregator  # noqa: E402  (local module, added to path above)
+import findings_aggregator  # noqa: E402
+import validate_findings  # noqa: E402
 
 
 _SKILL_DIR = Path(__file__).resolve().parent.parent
 REPO_ROOT = _SKILL_DIR if (_SKILL_DIR / "binary-identifier").is_dir() else _SKILL_DIR.parent
 PYTHON = sys.executable
+
+SOURCE_EXTS = {
+    ".py", ".js", ".ts", ".jsx", ".tsx", ".mjs", ".cjs",
+    ".cs", ".java", ".kt", ".rs", ".go", ".php", ".rb",
+}
+WEB_DEPLOY_NAMES = {
+    "package.json", "vite.config.js", "vite.config.ts", "next.config.js",
+    "next.config.mjs", "webpack.config.js", "angular.json", "vue.config.js",
+}
+OPENAPI_NAMES = {"openapi.json", "swagger.json"}
+SKIP_WALK_DIRS = {".git", "node_modules", "__pycache__", ".venv", "venv", "output"}
 
 
 # --- Data model --------------------------------------------------------------
@@ -62,6 +71,7 @@ class PhaseResult:
 class MissionReport:
     target: str
     started_at: str
+    target_sha256: str = ""
     finished_at: str = ""
     out_dir: str = ""
     fingerprint: dict = field(default_factory=dict)
@@ -71,6 +81,26 @@ class MissionReport:
 
 
 # --- Helpers -----------------------------------------------------------------
+
+def compute_sha256(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _iter_repo_files(target: Path):
+    if target.is_file():
+        yield target
+        return
+    for p in target.rglob("*"):
+        if not p.is_file():
+            continue
+        if any(part in SKIP_WALK_DIRS for part in p.parts):
+            continue
+        yield p
+
 
 def run(cmd: list[str], cwd: Path | None = None) -> tuple[int, str, str, float]:
     started = datetime.now(timezone.utc)
@@ -144,16 +174,13 @@ def choose_breach_skill(target: Path, fp: dict) -> Optional[str]:
     """Return the sub-skill name to run in Phase 2, or None if nothing fits."""
     name = target.name.lower()
     if target.is_dir():
-        # Heuristic: Electron apps ship resources/app.asar
-        if any(p.name.lower() == "app.asar" for p in target.rglob("*.asar")):
+        if any(p.name.lower() == "app.asar" for p in _iter_repo_files(target) if p.suffix.lower() == ".asar"):
             return "electron-builder-unpacker"
     if name.endswith(".asar"):
         return "electron-builder-unpacker"
     if name.endswith(".js.map") or "://" in str(target):
         return "javascript-deobfuscator"
     if "Python (Nuitka)" in fp.get("languages", []) or "Nuitka (Onefile)" in fp.get("packers", []):
-        # Check if .encrypted files exist alongside -> nuitka-decryptor
-        # Otherwise -> ida-nuitka-reconstructor (compiled-only, no encryption)
         parent = target.parent
         has_encrypted = any(parent.rglob("*.encrypted")) if parent.exists() else False
         return "nuitka-decryptor" if has_encrypted else "ida-nuitka-reconstructor"
@@ -167,11 +194,36 @@ def choose_breach_skill(target: Path, fp: dict) -> Optional[str]:
         return "rust-binary-analyzer"
     if "Java" in " ".join(fp.get("languages", [])):
         return "java-decompiler"
-    if name.endswith(".apk") or name.endswith(".xapk") or name.endswith(".apks"):
+    if name.endswith((".apk", ".xapk", ".apks")):
         return "android-apk-pentester"
     if "Android APK" in " ".join(fp.get("packers", [])):
         return "android-apk-pentester"
     return None
+
+
+def has_source_code_files(target: Path) -> bool:
+    """Return True when target is a directory containing readable source/config files."""
+    if not target.is_dir():
+        return False
+    return any(
+        p.suffix.lower() in SOURCE_EXTS or p.name.startswith(".env")
+        for p in _iter_repo_files(target)
+    )
+
+
+def has_web_deploy_artifacts(target: Path) -> bool:
+    """Return True when target contains web/frontend build configs or .env files."""
+    return any(
+        p.name in WEB_DEPLOY_NAMES or p.name.startswith(".env")
+        for p in _iter_repo_files(target)
+    )
+
+
+def find_openapi_specs(target: Path) -> list[Path]:
+    """Return OpenAPI/Swagger JSON files inside target."""
+    if target.is_file():
+        return [target] if target.name.lower() in OPENAPI_NAMES else []
+    return [p for p in _iter_repo_files(target) if p.name.lower() in OPENAPI_NAMES][:5]
 
 
 def has_container_cloud_artifacts(target: Path) -> bool:
@@ -179,7 +231,7 @@ def has_container_cloud_artifacts(target: Path) -> bool:
     if target.is_file():
         return target.name in {"Dockerfile", "docker-compose.yml", "docker-compose.yaml"} or target.suffix in {".tf", ".yaml", ".yml"}
     names = {"Dockerfile", "docker-compose.yml", "docker-compose.yaml", "compose.yml", "compose.yaml"}
-    return any(p.name in names or p.suffix == ".tf" for p in target.rglob("*") if p.is_file())
+    return any(p.name in names or p.suffix == ".tf" for p in _iter_repo_files(target))
 
 
 def has_supply_chain_artifacts(target: Path) -> bool:
@@ -187,6 +239,8 @@ def has_supply_chain_artifacts(target: Path) -> bool:
     names = {
         "package.json",
         "package-lock.json",
+        "pnpm-lock.yaml",
+        "yarn.lock",
         "requirements.txt",
         "pyproject.toml",
         "pom.xml",
@@ -195,8 +249,7 @@ def has_supply_chain_artifacts(target: Path) -> bool:
         "Cargo.lock",
         "packages.config",
     }
-    paths = [target] if target.is_file() else target.rglob("*")
-    return any(p.is_file() and (p.name in names or p.suffix == ".csproj") for p in paths)
+    return any(p.name in names or p.suffix == ".csproj" for p in _iter_repo_files(target))
 
 
 # --- Phase runners -----------------------------------------------------------
@@ -220,12 +273,10 @@ def run_js_extract(url_or_path: str, out_dir: Path) -> PhaseResult:
 
 
 def run_ida_nuitka_reconstruct(target: Path, out_dir: Path) -> PhaseResult:
-    """Run the full ida-nuitka-reconstructor pipeline: extract -> reconstruct."""
     nuitka_out = out_dir / "nuitka-reconstructed"
     nuitka_out.mkdir(parents=True, exist_ok=True)
     strings_json = str(nuitka_out / "extracted_strings.json")
 
-    # Step 1: Extract strings from PE .rsrc
     extract_script = REPO_ROOT / "ida-nuitka-reconstructor" / "scripts" / "extract_rsrc_strings.py"
     phase1 = make_phase("breach:extract", "ida-nuitka-reconstructor",
                         [PYTHON, str(extract_script), "--binary", str(target), "--out", strings_json,
@@ -235,14 +286,12 @@ def run_ida_nuitka_reconstruct(target: Path, out_dir: Path) -> PhaseResult:
         phase1.notes.append("String extraction failed - check PE format")
         return phase1
 
-    # Step 2: Reconstruct source
     recon_script = REPO_ROOT / "ida-nuitka-reconstructor" / "scripts" / "reconstruct_nuitka_source.py"
     phase2 = make_phase("breach:reconstruct", "ida-nuitka-reconstructor",
                         [PYTHON, str(recon_script), "--strings", strings_json,
                          "--out", str(nuitka_out / "source")])
 
-    # Merge phases into one result
-    combined = PhaseResult(
+    return PhaseResult(
         name="breach",
         skill="ida-nuitka-reconstructor",
         command=phase1.command + ["&&"] + phase2.command,
@@ -254,11 +303,9 @@ def run_ida_nuitka_reconstruct(target: Path, out_dir: Path) -> PhaseResult:
         artifacts=[strings_json, str(nuitka_out / "source")],
         notes=phase1.notes + phase2.notes,
     )
-    return combined
 
 
 def run_dotnet_decompile(target: Path, out_dir: Path) -> PhaseResult:
-    """Run dotnet-decompiler: decompile + analyze."""
     dotnet_out = out_dir / "dotnet-decompiled"
     dotnet_out.mkdir(parents=True, exist_ok=True)
 
@@ -288,7 +335,6 @@ def run_dotnet_decompile(target: Path, out_dir: Path) -> PhaseResult:
 
 
 def run_pyinstaller_unpack(target: Path, out_dir: Path) -> PhaseResult:
-    """Run pyinstaller-unpacker: unpack + decompile."""
     pyinst_out = out_dir / "pyinstaller-unpacked"
     pyinst_out.mkdir(parents=True, exist_ok=True)
 
@@ -318,7 +364,6 @@ def run_pyinstaller_unpack(target: Path, out_dir: Path) -> PhaseResult:
 
 
 def run_rust_analyze(target: Path, out_dir: Path) -> PhaseResult:
-    """Run rust-binary-analyzer on a Rust binary."""
     rust_out = out_dir / "rust-analysis"
     rust_out.mkdir(parents=True, exist_ok=True)
     script = REPO_ROOT / "rust-binary-analyzer" / "scripts" / "analyze_rust.py"
@@ -326,22 +371,18 @@ def run_rust_analyze(target: Path, out_dir: Path) -> PhaseResult:
                        [PYTHON, str(script), str(target), "--out", str(rust_out)])
     phase.artifacts = [str(rust_out)]
 
-    # Check if Tauri was detected -> auto-chain tauri-unpacker
     info_json = rust_out / "rust_info.json"
     if info_json.exists():
         try:
-            import json as _json
-            info = _json.loads(info_json.read_text(encoding='utf-8'))
-            if info.get('is_tauri'):
+            info = json.loads(info_json.read_text(encoding="utf-8"))
+            if info.get("is_tauri"):
                 phase.notes.append("Tauri detected - will auto-chain tauri-unpacker")
         except Exception:
             pass
-
     return phase
 
 
 def run_tauri_unpack(target: Path, out_dir: Path) -> PhaseResult:
-    """Unpack a Tauri app and analyse its frontend."""
     tauri_out = out_dir / "tauri-unpacked"
     tauri_out.mkdir(parents=True, exist_ok=True)
 
@@ -349,7 +390,6 @@ def run_tauri_unpack(target: Path, out_dir: Path) -> PhaseResult:
     phase1 = make_phase("breach:tauri-unpack", "tauri-unpacker",
                         [PYTHON, str(unpack_script), str(target), "--out", str(tauri_out)])
 
-    # Auto-analyse extracted assets
     assets_dir = tauri_out / "assets"
     if assets_dir.exists() and any(assets_dir.rglob("*")):
         analyze_script = REPO_ROOT / "tauri-unpacker" / "scripts" / "analyze_tauri.py"
@@ -368,21 +408,17 @@ def run_tauri_unpack(target: Path, out_dir: Path) -> PhaseResult:
             artifacts=[str(tauri_out), str(analysis_out)],
             notes=phase1.notes + phase2.notes,
         )
-
     return phase1
 
 
 def run_java_decompile(target: Path, out_dir: Path) -> PhaseResult:
-    """Decompile a Java JAR/WAR/APK/class file and analyse the source."""
     java_out = out_dir / "java-decompiled"
     java_out.mkdir(parents=True, exist_ok=True)
 
-    # Step 1: Decompile
     decompile_script = REPO_ROOT / "java-decompiler" / "scripts" / "decompile_java.py"
     phase1 = make_phase("breach:java-decompile", "java-decompiler",
                         [PYTHON, str(decompile_script), str(target), "--out", str(java_out)])
 
-    # Step 2: Analyse decompiled source
     src_dir = java_out / "src"
     if src_dir.exists() and any(src_dir.rglob("*.java")):
         analyze_script = REPO_ROOT / "java-decompiler" / "scripts" / "analyze_java.py"
@@ -401,12 +437,10 @@ def run_java_decompile(target: Path, out_dir: Path) -> PhaseResult:
             artifacts=[str(java_out), str(analysis_out)],
             notes=phase1.notes + phase2.notes,
         )
-
     return phase1
 
 
 def run_android_analyze(target: Path, out_dir: Path) -> PhaseResult:
-    """Run android-apk-pentester static APK/XAPK/APKS analysis."""
     android_out = out_dir / "android-apk-analysis"
     android_out.mkdir(parents=True, exist_ok=True)
     script = REPO_ROOT / "android-apk-pentester" / "scripts" / "analyze_apk.py"
@@ -420,10 +454,8 @@ def run_android_analyze(target: Path, out_dir: Path) -> PhaseResult:
 
 
 def run_network_analyze(target: Path, out_dir: Path, har_file: str | None = None) -> PhaseResult:
-    """Run network-interceptor analysis on a HAR/JSON capture file."""
     net_out = out_dir / "network-analysis"
     net_out.mkdir(parents=True, exist_ok=True)
-
     traffic_file = har_file or str(target)
     analyze_script = REPO_ROOT / "network-interceptor" / "scripts" / "analyze_traffic.py"
     return make_phase("audit:network", "network-interceptor",
@@ -431,17 +463,14 @@ def run_network_analyze(target: Path, out_dir: Path, har_file: str | None = None
 
 
 def run_memory_scan(dump_file: str, out_dir: Path) -> PhaseResult:
-    """Run memory-dumper scan on an existing dump file."""
     mem_out = out_dir / "memory-analysis"
     mem_out.mkdir(parents=True, exist_ok=True)
-
     scan_script = REPO_ROOT / "memory-dumper" / "scripts" / "scan_memory.py"
     return make_phase("audit:memory", "memory-dumper",
                       [PYTHON, str(scan_script), dump_file, "--out", str(mem_out)])
 
 
 def run_find_patch_targets(source_dir: Path, out_dir: Path) -> PhaseResult:
-    """Scan decompiled source for license check methods (works on any .cs source)."""
     script = REPO_ROOT / "dotnet-patcher" / "scripts" / "find_patch_targets.py"
     targets_json = out_dir / "patch_targets.json"
     return make_phase("audit:patch-targets", "dotnet-patcher",
@@ -449,8 +478,7 @@ def run_find_patch_targets(source_dir: Path, out_dir: Path) -> PhaseResult:
 
 
 def run_audit_generic(source_dir: Path, out_dir: Path) -> PhaseResult:
-    """Run dotnet analyze_dotnet.py on any decompiled source - its regex patterns
-    work on JS/Python too (API keys, tokens, URLs, base64 blobs)."""
+    """Run polyglot redacted secret/license/protection scan on source_dir."""
     script = REPO_ROOT / "dotnet-decompiler" / "scripts" / "analyze_dotnet.py"
     audit_out = out_dir / "audit-results"
     return make_phase("audit:secrets", "dotnet-decompiler",
@@ -458,7 +486,6 @@ def run_audit_generic(source_dir: Path, out_dir: Path) -> PhaseResult:
 
 
 def run_license_audit(source_dir: Path, out_dir: Path) -> PhaseResult:
-    """Defensive license robustness audit on recovered/owned source (no bypass)."""
     script = REPO_ROOT / "license-robustness-audit" / "scripts" / "audit_license.py"
     audit_out = out_dir / "license-audit"
     phase = make_phase("audit:license", "license-robustness-audit",
@@ -467,8 +494,34 @@ def run_license_audit(source_dir: Path, out_dir: Path) -> PhaseResult:
     return phase
 
 
+def run_web_deploy_audit(target: Path, out_dir: Path) -> PhaseResult:
+    """Run web-app-scanner pre-deploy source/config/sourcemap/XSS audit."""
+    audit_out = out_dir / "deploy-audit"
+    script = REPO_ROOT / "web-app-scanner" / "scripts" / "deploy_audit.py"
+    phase = make_phase(
+        "audit:web-deploy",
+        "web-app-scanner",
+        [PYTHON, str(script), str(target), "--out", str(audit_out)],
+    )
+    phase.artifacts = [str(audit_out)]
+    return phase
+
+
+def run_openapi_audit(spec_path: Path, out_dir: Path, idx: int = 1) -> PhaseResult:
+    """Run static OpenAPI/Swagger security audit via api-security-tester."""
+    sub = "api-spec-audit" if idx == 1 else f"api-spec-audit-{idx}"
+    audit_out = out_dir / sub
+    script = REPO_ROOT / "api-security-tester" / "scripts" / "test_api_security.py"
+    phase = make_phase(
+        "audit:openapi",
+        "api-security-tester",
+        [PYTHON, str(script), "--openapi", str(spec_path), "--out", str(audit_out)],
+    )
+    phase.artifacts = [str(audit_out)]
+    return phase
+
+
 def run_container_cloud_audit(target: Path, out_dir: Path) -> PhaseResult:
-    """Run container-cloud-auditor on deployment artifacts."""
     audit_out = out_dir / "container-cloud-auditor"
     script = REPO_ROOT / "container-cloud-auditor" / "scripts" / "analyze_container_cloud.py"
     phase = make_phase(
@@ -481,7 +534,6 @@ def run_container_cloud_audit(target: Path, out_dir: Path) -> PhaseResult:
 
 
 def run_supply_chain_audit(target: Path, out_dir: Path) -> PhaseResult:
-    """Run sbom-supply-chain-auditor on dependency manifests and lockfiles."""
     audit_out = out_dir / "sbom-supply-chain-auditor"
     script = REPO_ROOT / "sbom-supply-chain-auditor" / "scripts" / "analyze_supply_chain.py"
     phase = make_phase(
@@ -494,7 +546,6 @@ def run_supply_chain_audit(target: Path, out_dir: Path) -> PhaseResult:
 
 
 def find_recovered_source(out_dir: Path) -> Path | None:
-    """Find the first directory with recovered/decompiled source code."""
     candidates = [
         out_dir / "dotnet-decompiled",
         out_dir / "java-decompiled" / "src",
@@ -518,7 +569,6 @@ def run_nuitka_extract(target: Path, out_dir: Path) -> PhaseResult:
     script = REPO_ROOT / "nuitka-decryptor" / "scripts" / "analyze_binary.py"
     cmd = [PYTHON, str(script), str(target)]
     phase = make_phase("breach", "nuitka-decryptor", cmd)
-    # Mirror analyze stdout into output dir for record-keeping
     (out_dir / "nuitka").mkdir(parents=True, exist_ok=True)
     (out_dir / "nuitka" / "analyze.txt").write_text(
         phase.stdout_tail + "\n\n--- STDERR ---\n" + phase.stderr_tail,
@@ -534,45 +584,35 @@ def _find_files(roots: list[Path], suffixes: tuple[str, ...], name_globs: tuple[
     for root in roots:
         if not root or not root.exists():
             continue
-        it = [root] if root.is_file() else root.rglob("*")
-        for p in it:
-            if not p.is_file():
-                continue
+        for p in _iter_repo_files(root):
             if p.suffix.lower() in suffixes or any(p.match(g) for g in name_globs):
                 hits.append(p)
     return hits
 
 
 def auto_dynamic_evidence(target_path: Path | None, out_dir: Path, report: MissionReport) -> None:
-    """Auto-run DEFENSIVE analysis on any evidence already on disk:
-    network captures (HAR) and process memory dumps. No live interaction."""
     roots = [p for p in (target_path, out_dir) if p]
 
-    # network-interceptor: analyse an existing capture (never auto-captures live).
     caps = _find_files(roots, (".har",), ("captured*.json", "*flow*.json"))
     if caps:
         report.phases.append(run_network_analyze(caps[0], out_dir, har_file=str(caps[0])))
 
-    # memory-dumper: scan an existing dump (never auto-dumps a live process).
     dumps = _find_files(roots, (".dmp", ".dump", ".raw", ".mem"))
     if dumps:
         report.phases.append(run_memory_scan(str(dumps[0]), out_dir))
 
 
 def write_guidance(target_arg: str, fp: dict, out_dir: Path, ran_capture: bool, ran_dump: bool) -> Path:
-    """Emit GUIDANCE.md: for skills that need a live process / external tools /
-    manual setup, print exact commands for the USER to run. Circumvention skills
-    (keygen/patch/bypass/repack) are deliberately excluded per MASTER_POLICY."""
     langs = " ".join(fp.get("languages", [])) if isinstance(fp, dict) else ""
     packers = " ".join(fp.get("packers", [])) if isinstance(fp, dict) else ""
     is_native = bool((isinstance(fp, dict) and (fp.get("languages") or fp.get("packers"))))
 
     L = ["# Guided Next Steps (defensive)", "",
          "Steps the orchestrator cannot fully automate because they need a running",
-         "process, live traffic, or extra tooling. Run them yourself on the authorized",
-         "target; each is read-only / analysis-oriented.", ""]
+         "process, live traffic, or authorized active probing. Run them yourself on the",
+         "authorized target; each stays within MASTER_POLICY.md.", ""]
 
-    L.append("## Dynamic evidence")
+    L.append("## Dynamic & Live Verification")
     if not ran_capture:
         L += ["- **Capture app traffic** (network-interceptor) — needs the app running through a proxy:",
               "  ```bash",
@@ -590,6 +630,14 @@ def write_guidance(target_arg: str, fp: dict, out_dir: Path, ran_capture: bool, 
     else:
         L.append("- Memory dump found and scanned automatically. ✔")
 
+    L += [
+        "- **Authorized live web/API/logic testing** (if this artifact talks to an owned backend):",
+        "  ```bash",
+        "  python scripts/full_assess.py https://your-authorized-target --authorized --active --api --out output/live",
+        "  python web-logic-auditor/scripts/authz_diff.py --url https://your-authorized-target/api/resource/1 --auth-a \"Authorization: Bearer A\" --auth-b \"Authorization: Bearer B\" --authorized",
+        "  ```",
+    ]
+
     if is_native:
         L += ["", "## Native-binary analysis (as applicable)",
               f"_Fingerprint: languages=[{langs}] packers=[{packers}]_",
@@ -597,16 +645,16 @@ def write_guidance(target_arg: str, fp: dict, out_dir: Path, ran_capture: bool, 
               "- **Mitigation audit** (binary-protection-bypass) — identify ASLR/NX/CET/canary posture for the hardening report.",
               "- **Dynamic tracing** (frida-hooker) — needs the process running; generate a *tracing* hook (not a bypass):",
               "  ```bash",
-              "  python frida-hooker/scripts/generate_hooks.py --list        # see templates",
-              "  python frida-hooker/scripts/run_frida.py --help             # attach/spawn tracing",
+              "  python frida-hooker/scripts/generate_hooks.py --list",
+              "  python frida-hooker/scripts/run_frida.py --help",
               "  ```",
               "- **Constraint solving** (symbolic-execution-tools) — needs angr/z3; use for input-reachability analysis.",
               "- **Custom VM / bytecode** (vm-and-bytecode-reverse) — if the binary is an interpreter shell."]
 
     L += ["", "## Not automated — defensive boundary",
           "Per MASTER_POLICY §2, the toolkit does not auto-produce circumvention. The",
-          "following are excluded from the automatic flow: **master-unlock, dotnet-keygen,",
-          "binary-patcher, electron-builder-repacker**. For an authorized target, prefer the",
+          "following are excluded from the automatic flow: **dotnet-keygen, binary-patcher,",
+          "dotnet-patcher, electron-builder-repacker**. For an authorized target, prefer the",
           "defensive alternative: map the validation/entitlement flow, document weaknesses,",
           "and write source-level hardening + tests for the legitimate path."]
 
@@ -630,8 +678,9 @@ def execute_mission(
     is_url = "://" in target_arg
     target_path = Path(target_arg) if not is_url else None
 
-    # Phase 1 - Recon (only meaningful for local paths)
+    # Phase 1 - Provenance SHA-256 & Recon
     if target_path and target_path.exists() and target_path.is_file():
+        report.target_sha256 = compute_sha256(target_path)
         recon, fp = fingerprint_binary(target_path)
         report.phases.append(recon)
         report.fingerprint = fp
@@ -658,11 +707,11 @@ def execute_mission(
             duration_s=0.0,
         ))
 
-    # Phase 2 - Breach (auto-select)
+    # Phase 2 - Recover / Breach (auto-select)
     if is_url or (target_arg.endswith(".js.map")):
         report.phases.append(run_js_extract(target_arg, out_dir))
     elif target_path:
-        skill = choose_breach_skill(target_path, report.fingerprint if isinstance(report.fingerprint, dict) else {})
+        skill = choose_breach_skill(target_path, fp_dict)
         if skill == "electron-builder-unpacker":
             report.phases.append(run_electron_unpack(target_path, out_dir))
         elif skill == "nuitka-decryptor":
@@ -684,6 +733,17 @@ def execute_mission(
             report.phases.append(run_android_analyze(target_path, out_dir))
         elif skill == "javascript-deobfuscator":
             report.phases.append(run_js_extract(str(target_path), out_dir))
+        elif target_path.is_dir() and has_source_code_files(target_path):
+            report.phases.append(PhaseResult(
+                name="recover",
+                skill="(source-tree)",
+                command=[],
+                returncode=0,
+                stdout_tail="Target is already a readable source tree — proceeding directly to Phase 3 security auditors.",
+                stderr_tail="",
+                started_at=datetime.now(timezone.utc).isoformat(),
+                duration_s=0.0,
+            ))
         else:
             report.phases.append(PhaseResult(
                 name="breach",
@@ -697,35 +757,25 @@ def execute_mission(
                 notes=["See TOOLS.md for tool-assisted strategies (dnSpy, x64dbg, Ghidra)."],
             ))
 
-    # Phase 3 - Audit (auto for ALL target types)
+    # Phase 3 - Audit (auto for recovered AND plain source repositories)
     source_dir = find_recovered_source(out_dir)
-    breach_skill = None
-    if target_path:
-        breach_skill = choose_breach_skill(target_path, report.fingerprint if isinstance(report.fingerprint, dict) else {})
+    if source_dir is None and target_path and target_path.exists() and has_source_code_files(target_path):
+        source_dir = target_path
 
-    #   3a. Electron-specific analysis
     electron_unpacked = out_dir / "electron-unpacked"
     if electron_unpacked.exists():
         report.phases.append(run_electron_analyze(electron_unpacked, out_dir))
 
-    #   3b. .NET patch target scan
     dotnet_decompiled = out_dir / "dotnet-decompiled"
     if dotnet_decompiled.exists():
         report.phases.append(run_find_patch_targets(dotnet_decompiled, out_dir))
 
-    #   3c. Generic secret/license scan on any recovered source
     if source_dir and source_dir != dotnet_decompiled:
-        # dotnet-decompiler already runs analyze_dotnet internally, skip double-scan
         report.phases.append(run_audit_generic(source_dir, out_dir))
-    elif source_dir and source_dir == dotnet_decompiled:
-        # Already audited inside run_dotnet_decompile, note it
-        pass
 
-    #   3c-2. Defensive license robustness audit on recovered source (no bypass).
     if source_dir:
         report.phases.append(run_license_audit(source_dir, out_dir))
 
-    #   3d. Deployment and supply-chain audit on original/recovered source trees
     audit_targets = []
     if target_path and target_path.exists():
         audit_targets.append(target_path)
@@ -733,14 +783,22 @@ def execute_mission(
         audit_targets.append(source_dir)
 
     seen_audit_targets = set()
+    openapi_idx = 0
     for audit_target in audit_targets:
         key = str(audit_target.resolve())
         if key in seen_audit_targets:
             continue
         seen_audit_targets.add(key)
-        if audit_target.exists() and has_container_cloud_artifacts(audit_target):
+        if not audit_target.exists():
+            continue
+        if has_web_deploy_artifacts(audit_target):
+            report.phases.append(run_web_deploy_audit(audit_target, out_dir))
+        for spec_file in find_openapi_specs(audit_target):
+            openapi_idx += 1
+            report.phases.append(run_openapi_audit(spec_file, out_dir, idx=openapi_idx))
+        if has_container_cloud_artifacts(audit_target):
             report.phases.append(run_container_cloud_audit(audit_target, out_dir))
-        if audit_target.exists() and has_supply_chain_artifacts(audit_target):
+        if has_supply_chain_artifacts(audit_target):
             report.phases.append(run_supply_chain_audit(audit_target, out_dir))
 
     #   3e. Dynamic evidence (auto) + guided next steps.
@@ -753,13 +811,11 @@ def execute_mission(
     report.phases.append(PhaseResult(
         name="guided", skill="(guidance)", command=[], returncode=0,
         stdout_tail=f"Auto-ran: capture={ran_capture}, memory-scan={ran_dump}. "
-                    f"Manual steps written to {guidance_path.name} "
-                    f"(frida/symbolic/anti-debug/mitigation; circumvention excluded per policy).",
+                    f"Manual steps written to {guidance_path.name}.",
         stderr_tail="", started_at=datetime.now(timezone.utc).isoformat(), duration_s=0.0,
         artifacts=[str(guidance_path)],
     ))
 
-    # Phase 4 - Defensive remediation advisory.
     if include_remediation_note:
         report.phases.append(PhaseResult(
             name="remediation",
@@ -776,39 +832,43 @@ def execute_mission(
             duration_s=0.0,
         ))
 
-    # Phase 5 - Defensive report packaging advisory.
     if include_report_package_note:
         report.phases.append(PhaseResult(
             name="report-package",
             skill="(advisory)",
             command=[],
             returncode=0,
-            stdout_tail="Use REPORT.md and mission.json as the export package for defensive review.",
+            stdout_tail="Use REPORT.md, findings.json, and mission.json as the export package for defensive review.",
             stderr_tail="",
             started_at=datetime.now(timezone.utc).isoformat(),
             duration_s=0.0,
         ))
 
-    # Phase 4.5 - Aggregate scanner output into one verdict-disciplined findings.json.
-    # Every auto-harvested record is `needs_validation` (a scanner hit is a candidate,
-    # not a confirmed boundary violation) per AUDIT-METHOD.md.
+    # Phase 4.5 - Aggregate scanner output & validate against report-schema.json.
     try:
         findings_path, findings_summary = findings_aggregator.write_findings(out_dir)
+        records = json.loads(findings_path.read_text(encoding="utf-8"))
+        val_errors = validate_findings.validate(records)
+        findings_summary["schema_valid"] = len(val_errors) == 0
+        if val_errors:
+            findings_summary["validation_errors"] = val_errors
         report.findings_summary = findings_summary
         report.phases.append(PhaseResult(
-            name="findings", skill="(aggregate)", command=[], returncode=0,
+            name="findings", skill="(aggregate)",
+            command=[],
+            returncode=0 if not val_errors else 1,
             stdout_tail=(
                 f"Aggregated {findings_summary.get('total', 0)} candidate(s) into "
-                f"{findings_path.name} (all needs_validation). "
-                f"By advisory severity: {findings_summary.get('candidate_severity', {})}. "
-                "Promote to confirmed only after demonstrating boundary + result "
-                "(see AUDIT-METHOD.md); validate with scripts/validate_findings.py."
+                f"{findings_path.name} (schema_valid={findings_summary['schema_valid']}). "
+                f"By advisory severity: {findings_summary.get('candidate_severity', {})}."
             ),
-            stderr_tail="", started_at=datetime.now(timezone.utc).isoformat(), duration_s=0.0,
+            stderr_tail="\n".join(val_errors),
+            started_at=datetime.now(timezone.utc).isoformat(),
+            duration_s=0.0,
             artifacts=[str(findings_path)],
         ))
-    except Exception as exc:  # never let aggregation break the run
-        report.findings_summary = {"error": str(exc)}
+    except Exception as exc:
+        report.findings_summary = {"error": str(exc), "schema_valid": False}
 
     # Inventory deliverables
     deliverables: dict = {"source": [], "findings": [], "remediation": [], "reports": []}
@@ -817,13 +877,13 @@ def execute_mission(
             continue
         rel = str(path.relative_to(out_dir)).replace("\\", "/")
         lower = path.name.lower()
-        if lower.endswith((".js", ".ts", ".jsx", ".tsx")) or "source" in rel:
+        if lower.endswith((".js", ".ts", ".jsx", ".tsx", ".py", ".cs", ".java")) or "source" in rel:
             deliverables["source"].append(rel)
         if "secret" in lower or "endpoint" in lower or "finding" in lower:
             deliverables["findings"].append(rel)
         if "remediation" in lower or "fix" in lower:
             deliverables["remediation"].append(rel)
-        if lower in {"report.md", "mission.json"}:
+        if lower in {"report.md", "mission.json", "guidance.md"}:
             deliverables["reports"].append(rel)
     report.deliverables = deliverables
 
@@ -838,9 +898,13 @@ def write_report(report: MissionReport, out_dir: Path) -> None:
     )
 
     lines = [
-        "# Master RE Orchestrator Report",
+        "# Authorized Artifact & Repository Audit Report",
         "",
         f"- Target: `{report.target}`",
+    ]
+    if report.target_sha256:
+        lines.append(f"- Target SHA-256: `{report.target_sha256}`")
+    lines.extend([
         f"- Started: {report.started_at}",
         f"- Finished: {report.finished_at}",
         f"- Output dir: `{report.out_dir}`",
@@ -851,7 +915,7 @@ def write_report(report: MissionReport, out_dir: Path) -> None:
         "```",
         "",
         "## Phases",
-    ]
+    ])
     for p in report.phases:
         status = "OK" if p.returncode == 0 else f"FAIL ({p.returncode})"
         lines.extend([
@@ -875,10 +939,8 @@ def write_report(report: MissionReport, out_dir: Path) -> None:
         "## Findings (verdict discipline)",
         "",
         "Auto-harvested scanner hits are recorded as **candidates** (`needs_validation`) "
-        "in `findings.json`, not confirmed vulnerabilities. A candidate carries an "
-        "*advisory* `candidate_severity` only; authoritative severity is assigned to a "
-        "record **only after** it is promoted to `confirmed` with a demonstrated "
-        "boundary + observable result. See [AUDIT-METHOD.md](../AUDIT-METHOD.md).",
+        "in `findings.json`, not confirmed vulnerabilities. Authoritative severity is assigned "
+        "only after demonstrating a crossed trust boundary + observable result (`AUDIT-METHOD.md`).",
         "",
         "```json",
         json.dumps(fs, indent=2, ensure_ascii=False),
@@ -890,19 +952,6 @@ def write_report(report: MissionReport, out_dir: Path) -> None:
         "```json",
         json.dumps(report.deliverables, indent=2, ensure_ascii=False),
         "```",
-        "",
-        "---",
-        "## Ủng hộ dự án",
-        "",
-        "Nếu dự án giúp ích cho công việc nghiên cứu hoặc phòng thủ của bạn, bạn có thể ủng hộ để duy trì tài liệu, test và các workflow mới. Mọi khoản đóng góp đều hoàn toàn tự nguyện.",
-        "",
-        "- Ngân hàng: **TPBank**",
-        "- Chủ tài khoản: **PHAM THANH NAM**",
-        "- Số tài khoản: **69238686888**",
-        "",
-        '<p align="center">',
-        '  <img src="https://raw.githubusercontent.com/ptn1411/skill/main/qr-sepay.png" alt="QR SePay TPBank" width="300">',
-        '</p>',
     ])
     (out_dir / "REPORT.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
 

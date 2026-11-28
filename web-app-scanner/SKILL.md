@@ -1,7 +1,7 @@
 ---
 name: web-app-scanner
-description: "Authorized web application testing from the CLI, including local pre-deploy source/config audits, subdomain enumeration, passive recon, non-destructive active vulnerability checks, and guarded SQL injection testing. Use for reviewing deploy secrets, frontend build artifacts and source maps, admin defaults, static XSS sinks, or an authorized live web estate."
-allowed-tools: Read, Write, Edit, Glob, Grep, Bash
+description: "Use when performing authorized web application testing from the CLI, including pre-deploy source/config audits, subdomain and takeover enumeration, passive recon, non-destructive active vulnerability checks, and guarded SQL injection testing."
+allowed-tools: Read, Write, Edit, Glob, Grep, Bash, WebFetch, WebSearch
 ---
 
 # Web App Scanner

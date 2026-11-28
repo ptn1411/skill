@@ -1,6 +1,7 @@
 ---
 name: sbom-supply-chain-auditor
-description: Audit dependency manifests and lockfiles for SBOM extraction, risky install scripts, unpinned versions, remote/git dependency sources, dependency-confusion and typosquat/known-malicious package names, lockfile integrity gaps, copyleft license risk, and secret-like values.
+description: Use when auditing dependency manifests and lockfiles for SBOM extraction, risky install scripts, unpinned versions, remote/git dependency sources, dependency confusion, typosquat/malicious packages, lockfile integrity gaps, license risk, and secret-like values.
+allowed-tools: Read, Write, Edit, Glob, Grep, Bash
 ---
 
 # SBOM Supply Chain Auditor

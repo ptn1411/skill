@@ -37,8 +37,18 @@ class LinkSkillsPathTests(unittest.TestCase):
                     fake_home / ".gemini" / "skills",
                     fake_home / ".claude" / "skills",
                     fake_home / ".agents" / "skills",
+                    fake_home / ".codex" / "skills",
+                    fake_home / ".cline" / "skills",
+                    fake_home / ".copilot" / "skills",
                 ],
             )
+
+    def test_windows_disk_cleanup_is_registered_in_skills_to_link(self):
+        spec = importlib.util.spec_from_file_location("repo_link_skills", SCRIPT)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        linked_targets = {dest for _, dest in module.skills_to_link}
+        self.assertIn("windows-disk-cleanup", linked_targets)
 
 
 if __name__ == "__main__":

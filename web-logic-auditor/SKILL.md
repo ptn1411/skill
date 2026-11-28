@@ -1,7 +1,7 @@
 ---
 name: web-logic-auditor
-description: "Authorized testing of access-control and business-logic flaws that pattern scanners cannot find — IDOR/BOLA, broken function-level authorization, mass assignment, business-logic abuse, and race conditions. A reasoning-driven methodology (Subject×Object×Action matrices, state-machine modeling, invariant analysis) plus two helper tools: authz_diff.py (two-identity response differ) and race_probe.py (concurrency probe)."
-allowed-tools: Read, Write, Edit, Glob, Grep, Bash
+description: "Use when performing authorized testing of access-control and business-logic flaws — IDOR/BOLA, broken function-level authorization, mass assignment, state-machine abuse, and race conditions."
+allowed-tools: Read, Write, Edit, Glob, Grep, Bash, WebFetch, WebSearch
 ---
 
 # Web Logic Auditor

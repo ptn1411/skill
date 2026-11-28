@@ -1,6 +1,7 @@
 ---
 name: orchestrator-plugin-sdk
-description: Scaffold and validate new toolkit skills with the standard file layout, metadata, output contract, and orchestrator registration checklist.
+description: Use when scaffolding or validating toolkit skills against the standard file layout, metadata, allowed-tools declaration, output contract, and orchestrator registration checklist.
+allowed-tools: Read, Write, Edit, Glob, Grep, Bash
 ---
 
 # Orchestrator Plugin SDK

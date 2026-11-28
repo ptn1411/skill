@@ -28,6 +28,8 @@ def validate_skill(skill_dir: Path | str) -> dict:
             errors.append("SKILL.md missing normalized name")
         if not re.search(r"(?m)^description:\s*.+", text):
             errors.append("SKILL.md missing description")
+        if not re.search(r"(?m)^allowed-tools:\s*.+", text):
+            warnings.append("SKILL.md missing allowed-tools declaration")
         for section in REQUIRED_SECTIONS:
             if section not in text:
                 warnings.append(f"missing section: {section}")

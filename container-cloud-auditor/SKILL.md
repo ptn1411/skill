@@ -1,6 +1,7 @@
 ---
 name: container-cloud-auditor
-description: Audit Docker, Compose, Kubernetes, Terraform, and cloud configuration for exposed services, privileged runtime settings, hardcoded secrets, and risky infrastructure defaults.
+description: Use when auditing Docker, Compose, Kubernetes, Terraform, and cloud deployment configurations for exposed services, privileged runtime settings, hardcoded secrets, and risky infrastructure defaults.
+allowed-tools: Read, Write, Edit, Glob, Grep, Bash
 ---
 
 # Container Cloud Auditor

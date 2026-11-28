@@ -1,0 +1,4 @@
+interface:
+  display_name: "Windows Disk Cleanup"
+  short_description: "Scan and safely clean Windows dev disk usage"
+  default_prompt: "Use $windows-disk-cleanup to scan disk usage and propose safe cleanup steps."

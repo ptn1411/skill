@@ -102,6 +102,21 @@ class OrchestratorAuditorDetectionTests(unittest.TestCase):
         self.assertIn("continue with defensive analysis", text)
         self.assertNotIn("I cannot help weaken licensing enforcement.", text)
 
+    def test_no_donation_or_bank_footer_in_code_docs_or_manifests(self):
+        banned = ("69238686888", "tpbank", "qr-sepay", "project support footer")
+        targets = [
+            ROOT / "README.md",
+            ROOT / "SKILL.md",
+            ROOT / "scripts" / "orchestrate.py",
+            ROOT / "scripts" / "full_assess.py",
+            *(ROOT / "agents").glob("*.yaml"),
+        ]
+        for path in targets:
+            with self.subTest(path=path.name):
+                low = path.read_text(encoding="utf-8").lower()
+                for token in banned:
+                    self.assertNotIn(token, low)
+
 
 if __name__ == "__main__":
     unittest.main()

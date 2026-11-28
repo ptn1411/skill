@@ -11,7 +11,7 @@ as `candidate_severity` (advisory triage priority only). A human or a verifier
 step promotes a candidate to `confirmed` (adding boundary/trace/evidence/fix) or
 to `rejected`; this module never assigns authoritative severity itself.
 
-Used by orchestrate.py, but importable and testable on its own.
+Used by orchestrate.py and full_assess.py, and importable/testable standalone.
 """
 
 from __future__ import annotations
@@ -24,6 +24,19 @@ from typing import Any, Iterable
 
 _SEVERITIES = {"critical", "high", "medium", "low", "informational"}
 _FP_SANITIZE = re.compile(r"[^A-Za-z0-9._:/@+-]+")
+
+_ELECTRON_SEVERITY = {
+    "nodeintegration enabled": "high",
+    "contextisolation disabled": "high",
+    "enableremotemodule enabled": "high",
+    "websecurity disabled": "high",
+    "allowrunninginsecurecontent enabled": "medium",
+    "sandbox disabled": "medium",
+    "ipcrenderer exposed broadly": "medium",
+    "unsafe eval usage": "medium",
+    "shell.openexternal usage": "medium",
+    "remote module import": "medium",
+}
 
 
 def _norm_severity(value: Any) -> str:
@@ -93,7 +106,6 @@ def _candidate(
 
 
 # --- Per-skill adapters ------------------------------------------------------
-# Each adapter is defensive: unknown/renamed fields degrade, they never raise.
 
 _GENERIC_MISSING = (
     "Static/heuristic match only: the crossed boundary, reachability, and "
@@ -101,25 +113,51 @@ _GENERIC_MISSING = (
 )
 
 
+def _infer_skill_name(default_skill: str, data: Any) -> str:
+    if isinstance(data, dict):
+        explicit = data.get("skill")
+        if isinstance(explicit, str) and explicit.strip():
+            return explicit.strip()
+        if "url" in data and isinstance(data.get("findings"), list):
+            return "web-app-scanner"
+        if "hosts" in data and isinstance(data.get("findings"), list):
+            return "network-scanner"
+    low = default_skill.lower()
+    if low.startswith("web-") or low in {"web", "deploy-audit", "estate"}:
+        return "web-app-scanner"
+    if low == "nmap":
+        return "network-scanner"
+    if low == "hunt":
+        return "windows-log-hunter"
+    if low.startswith("api"):
+        return "api-security-tester"
+    return default_skill
+
+
 def _from_generic_findings(skill: str, data: Any, plan: str) -> list[dict]:
-    """Read the common {'findings': [{severity,category,title,file,line,evidence}]} shape."""
+    """Read {'findings': [{severity,category,title,file|path|url,line,evidence|detail}]}."""
     out: list[dict] = []
     items = data.get("findings") if isinstance(data, dict) else None
     if not isinstance(items, list):
         return out
+    resolved_skill = _infer_skill_name(skill, data)
+    default_url = str(data.get("url") or data.get("target") or "unknown") if isinstance(data, dict) else "unknown"
+
     for it in items:
         if not isinstance(it, dict):
             continue
+        # Skip pure informational TLS/cert banners if desired? Keep them normalized as informational candidates
         ev = []
-        for key in ("evidence", "recommendation", "why", "fix"):
+        for key in ("evidence", "detail", "recommendation", "why", "fix", "reason"):
             val = it.get(key)
             if val:
                 ev.append(f"{key}: {val}")
+        loc_file = str(it.get("file") or it.get("path") or it.get("url") or default_url or "unknown")
         out.append(_candidate(
-            skill=skill,
+            skill=resolved_skill,
             category=str(it.get("category") or it.get("id") or "general"),
             title=str(it.get("title") or it.get("category") or "candidate"),
-            file=str(it.get("file") or it.get("path") or "unknown"),
+            file=loc_file,
             line=it.get("line"),
             severity=it.get("severity"),
             evidence=ev,
@@ -129,13 +167,107 @@ def _from_generic_findings(skill: str, data: Any, plan: str) -> list[dict]:
     return out
 
 
+def _from_electron_analysis(data: Any) -> list[dict]:
+    """Normalize electron-app-analyzer's `electron_analysis.json` (`file_findings`)."""
+    out: list[dict] = []
+    if not isinstance(data, dict):
+        return out
+    file_findings = data.get("file_findings")
+    if not isinstance(file_findings, dict):
+        return out
+    plan = (
+        "Inspect the BrowserWindow creation and preload/ipcMain handlers to confirm "
+        "untrusted renderer content can cross into main-process execution."
+    )
+    for rel_file, labels in file_findings.items():
+        if not isinstance(labels, list):
+            continue
+        for label in labels:
+            lbl = str(label).strip()
+            if not lbl:
+                continue
+            sev = _ELECTRON_SEVERITY.get(lbl.lower(), "low")
+            cat = "electron-ipc" if "ipc" in lbl.lower() else "electron-webpreferences"
+            out.append(_candidate(
+                skill="electron-app-analyzer",
+                category=cat,
+                title=f"Electron indicator: {lbl}",
+                file=str(rel_file),
+                line=None,
+                severity=sev,
+                evidence=[f"pattern matched in {rel_file}: {lbl}"],
+                missing_fact="Static Electron indicator; untrusted input reachability to BrowserWindow/IPC sink not yet verified.",
+                validation_plan=plan,
+            ))
+    return out
+
+
+def _from_apk_analysis(data: Any) -> list[dict]:
+    """Normalize android-apk-pentester's `apk_analysis.json` without exposing secrets."""
+    out: list[dict] = []
+    if not isinstance(data, dict):
+        return out
+    apk_file = str(data.get("file") or "AndroidManifest.xml")
+    plan = (
+        "Decompile with java-decompiler/JADX and verify in an isolated Android lab "
+        "emulator whether the component, permission, or key is reachable by an untrusted caller."
+    )
+
+    for perm in data.get("dangerous_permissions", []) or []:
+        if not isinstance(perm, dict):
+            continue
+        p_name = str(perm.get("permission") or "android.permission.UNKNOWN")
+        desc = str(perm.get("description") or "")
+        out.append(_candidate(
+            skill="android-apk-pentester",
+            category="android-permission",
+            title=f"Dangerous Android permission requested: {p_name}",
+            file=apk_file,
+            line=None,
+            severity="low",
+            evidence=[f"{p_name}: {desc}"],
+            missing_fact="Permission declaration alone does not prove abuse or excessive privilege without reviewing runtime usage.",
+            validation_plan=plan,
+        ))
+
+    interesting = data.get("interesting_strings")
+    if isinstance(interesting, dict):
+        for key_item in interesting.get("api_keys", []) or []:
+            if not isinstance(key_item, dict):
+                continue
+            k_type = str(key_item.get("type") or "api-key")
+            if k_type == "uuid":
+                continue
+            fp = str(key_item.get("fingerprint") or "redacted")
+            length = key_item.get("length", "?")
+            out.append(_candidate(
+                skill="android-apk-pentester",
+                category="secret",
+                title=f"Embedded {k_type} indicator in DEX ({fp})",
+                file=apk_file,
+                line=None,
+                severity="high" if "stripe" in k_type or "google-api" in k_type else "medium",
+                evidence=[f"type={k_type}, fingerprint={fp}, len={length}"],
+                missing_fact="Confirm whether the key is unrestricted/privileged on the backend or an intentionally public client identifier.",
+                validation_plan=plan,
+            ))
+
+    return out
+
+
 def harvest(out_dir: Path) -> list[dict]:
-    """Scan a completed orchestrator output dir and return normalized candidate records."""
+    """Scan a completed orchestrator/assessment output dir and return normalized candidate records."""
     findings: list[dict] = []
     seen: set[str] = set()
 
+    def _add(records: Iterable[dict]) -> None:
+        for rec in records:
+            if rec["fingerprint"] in seen:
+                continue
+            seen.add(rec["fingerprint"])
+            findings.append(rec)
+
     sources = [
-        # (skill, json path, validation plan)
         ("container-cloud-auditor",
          out_dir / "container-cloud-auditor" / "findings.json",
          "Render the config for the real deployment and confirm the risky setting "
@@ -152,35 +284,65 @@ def harvest(out_dir: Path) -> list[dict]:
          out_dir / "audit-results" / "findings.json",
          "Confirm the value is a live secret (not a placeholder/test fixture) and "
          "that it is reachable by an untrusted principal before confirming."),
+        ("secrets-scan",
+         out_dir / "dotnet-decompiled" / "analysis" / "findings.json",
+         "Confirm the decompiled secret/token is active and reachable by an untrusted principal."),
+        ("web-app-scanner",
+         out_dir / "deploy-audit" / "findings.json",
+         "Verify the pre-deploy secret/sourcemap/XSS sink is effective in the production build and reachable."),
+        ("api-security-tester",
+         out_dir / "api-spec-audit" / "findings.json",
+         "Confirm on a staging/authorized API instance that the flagged route or JWT/schema behavior holds at runtime."),
+        ("api-security-tester",
+         out_dir / "api" / "findings.json",
+         "Confirm with an authorized baseline/non-owner request whether the exposed spec, introspection, or header gap crosses a trust boundary."),
+        ("network-scanner",
+         out_dir / "nmap" / "findings.json",
+         "Verify network reachability from the untrusted segment and confirm exact service patch level before confirming."),
+        ("windows-log-hunter",
+         out_dir / "hunt" / "findings.json",
+         "Correlate the Windows Event ID against authorized admin/maintenance activity on the host."),
     ]
 
+    handled_paths: set[Path] = set()
     for skill, path, plan in sources:
         if not path.exists():
             continue
+        handled_paths.add(path.resolve())
         data = _load_json(path)
-        if data is None:
-            continue
-        for rec in _from_generic_findings(skill, data, plan):
-            if rec["fingerprint"] in seen:
-                continue
-            seen.add(rec["fingerprint"])
-            findings.append(rec)
+        if data is not None:
+            _add(_from_generic_findings(skill, data, plan))
 
-    # Fallback: any other *findings*.json produced by a future/renamed skill.
-    for path in out_dir.rglob("*findings*.json"):
+    # Dedicated adapter: electron-app-analyzer
+    elec_json = out_dir / "electron-analysis" / "electron_analysis.json"
+    if elec_json.exists():
+        handled_paths.add(elec_json.resolve())
+        elec_findings_map = out_dir / "electron-analysis" / "findings.json"
+        if elec_findings_map.exists():
+            handled_paths.add(elec_findings_map.resolve())
+        _add(_from_electron_analysis(_load_json(elec_json)))
+
+    # Dedicated adapter: android-apk-pentester
+    apk_json = out_dir / "android-apk-analysis" / "apk_analysis.json"
+    if apk_json.exists():
+        handled_paths.add(apk_json.resolve())
+        _add(_from_apk_analysis(_load_json(apk_json)))
+
+    # Fallback: any other *findings*.json produced by web-1..N, api-1..N, or future skills.
+    for path in sorted(out_dir.rglob("*findings*.json")):
         if path.name == "findings.json" and path.parent == out_dir:
             continue  # our own aggregated file
+        if path.resolve() in handled_paths:
+            continue
         rel_parent = path.parent.name or "unknown-skill"
-        if rel_parent in {s[0] for s in sources} or "license-audit" in str(path):
-            continue  # already handled above
         data = _load_json(path)
         if data is None:
             continue
-        for rec in _from_generic_findings(rel_parent, data, _GENERIC_MISSING):
-            if rec["fingerprint"] in seen:
-                continue
-            seen.add(rec["fingerprint"])
-            findings.append(rec)
+        _add(_from_generic_findings(
+            rel_parent,
+            data,
+            "Reproduce the candidate safely on the authorized target and record boundary + observed result.",
+        ))
 
     return findings
 
@@ -189,8 +351,10 @@ def summarize(findings: list[dict]) -> dict:
     """Counts by verdict and, for candidates, by advisory severity."""
     by_verdict: dict[str, int] = {}
     by_candidate_severity: dict[str, int] = {}
+    by_skill: dict[str, int] = {}
     for f in findings:
         by_verdict[f["verdict"]] = by_verdict.get(f["verdict"], 0) + 1
+        by_skill[f["skill"]] = by_skill.get(f["skill"], 0) + 1
         if f["verdict"] == "needs_validation":
             sev = f.get("candidate_severity", "low")
             by_candidate_severity[sev] = by_candidate_severity.get(sev, 0) + 1
@@ -198,6 +362,7 @@ def summarize(findings: list[dict]) -> dict:
         "total": len(findings),
         "by_verdict": by_verdict,
         "candidate_severity": by_candidate_severity,
+        "by_skill": by_skill,
     }
 
 

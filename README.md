@@ -11,13 +11,14 @@ Dự án cung cấp cả hướng dẫn cho AI agent lẫn các CLI Python có t
 
 | Nhóm | Khả năng |
 |---|---|
-| Điều phối | Nhận diện target và chọn workflow phù hợp; có thể tổng hợp nhiều phase vào một báo cáo |
-| Artifact | Fingerprint binary, compiler, packager và framework; khôi phục cấu trúc phục vụ audit được ủy quyền |
-| Web và mạng | Kiểm tra bề mặt dịch vụ, cấu hình TLS/header/CORS và các lỗi web trong phạm vi hợp pháp |
+| Điều phối đa tầng | Tự động phân loại mục tiêu (`IP`, `URL`, `CVE`, `EDB-ID`, `vuln-XXXX.md`, `APK`, binary, source repo) theo 3 tầng ủy quyền (Passive / `--authorized --active` / `--allow-write`); gom và xác thực `findings.json` theo `report-schema.json` |
+| Artifact & Source Repo | Ghi nhận `SHA-256`, fingerprint binary/compiler/packager, khôi phục cấu trúc và quét đa ngôn ngữ (secret ẩn danh `sha256`, license robustness, pre-deploy web/sourcemap/XSS, OpenAPI) |
+| Web, API & Logic | Kiểm tra TLS/header/CORS, subdomain takeover, active probes không phá hủy (`XSS`, `LFI`, `CRLF`, `SSTI`, `SSRF`), kiểm thử **REST/GraphQL/OpenAPI/JWT** (`api-security-tester`), SQLi có kiểm soát và lỗi logic/IDOR/race (`web-logic-auditor`) |
+| Mobile Android | Phân tích tĩnh `APK/XAPK/APKS`, kiểm tra quyền nguy hiểm, ẩn danh API key rò rỉ và thiết lập môi trường kiểm thử emulator/mitmproxy/Frida có ủy quyền |
 | Phụ thuộc và hạ tầng | Lập SBOM, rà soát supply chain, Docker, Kubernetes, Terraform và cấu hình cloud |
-| Windows | Threat hunting trên Windows Event Logs và phân tích bằng chứng cục bộ |
-| CVE và PoC công khai | Tra cứu CVE, EDB-ID, sản phẩm và phiên bản trong Exploit-DB mà không tự tải hoặc chạy exploit |
-| Báo cáo | Sinh kết quả có cấu trúc, xếp mức độ nghiêm trọng và đề xuất remediation phòng thủ |
+| Windows | Threat hunting trên Windows Event Logs (`windows-log-hunter`) và dọn dẹp an toàn bộ nhớ đệm phát triển (`windows-disk-cleanup`) |
+| CVE và Threat Intel | Tra cứu đa nguồn CISA KEV, FIRST EPSS, NIST NVD, Shodan InternetDB, Exploit-DB và tự động làm giàu CVE (`--cve-enrich`) |
+| Báo cáo & PoC kiểm chứng | Chuẩn hóa verdict (`confirmed` / `needs_validation` / `rejected`), sinh PoC + script verify tự động có bước cleanup (`pentest-script-generator`) |
 
 Các skill chuyên biệt nằm trong từng thư mục con. Điểm vào chính là [SKILL.md](./SKILL.md); danh sách công cụ ngoài và điều kiện cài đặt nằm trong [TOOLS.md](./TOOLS.md).
 
@@ -30,7 +31,7 @@ Yêu cầu Python 3.10 trở lên. Hướng dẫn chi tiết từng bước xem 
 ```powershell
 git clone https://github.com/ptn1411/skill.git
 cd skill
-python -m pip install -r requirements.txt
+uv pip install -r requirements.txt   # Hoặc: python -m pip install -r requirements.txt
 ```
 
 > [!TIP]
@@ -59,16 +60,20 @@ python scripts\link_skills.py --mode junction
 Tự động phân loại mục tiêu (IP, URL web, binary, file bundle, sourcemap) và chạy chuỗi skill tương ứng:
 
 ```powershell
-# Chạy chuỗi đánh giá toàn diện mục tiêu mạng / web (Nmap -> Web Recon -> Báo cáo tổng hợp)
+# Chạy chuỗi đánh giá thụ động mặc định (Tier 1: Nmap -> Web Recon -> findings.json đã xác thực)
 python scripts\full_assess.py https://app.example.com --out output\assessment
-python scripts\full_assess.py 192.168.1.10 --out output\assessment
 
-# Tự động nhận diện và phân tích artifact nhị phân / ứng dụng / sourcemap
+# Chạy chuỗi kiểm thử chủ động đầy đủ trong phạm vi được ủy quyền (Tier 2: Active Web + API/GraphQL/OpenAPI + CVE Intel)
+python scripts\full_assess.py https://app.example.com --authorized --active --crawl 1 --api --cve-enrich --out output\assessment
+python scripts\full_assess.py 192.168.1.10 --authorized --active --cve-enrich --out output\assessment
+
+# Tự động nhận diện và audit artifact nhị phân, APK, hoặc thư mục mã nguồn (Web/API/IaC/SBOM)
 python scripts\orchestrate.py "C:\path\to\owned-app.exe" --out output
-python scripts\orchestrate.py "C:\path\to\app-folder" --out output
+python scripts\orchestrate.py "C:\path\to\source-repo" --out output
 
-# Xem trước luồng phân loại (dry-run) mà không thực thi
-python scripts\assess.py example.com --dry-run
+# Bộ điều phối đơn điểm hỗ trợ IP, URL, CVE, EDB-ID, vuln-XXXX.md, APK, thư mục dự án
+python scripts\assess.py CVE-2024-6387 --dry-run
+python scripts\assess.py https://api.example.com --type api --authorized --active --dry-run
 ```
 
 ### 2. Tra cứu lỗ hổng & Threat Intelligence
@@ -95,11 +100,23 @@ python container-cloud-auditor\scripts\analyze_container_cloud.py . --out output
 python sbom-supply-chain-auditor\scripts\analyze_supply_chain.py . --out output\sbom
 ```
 
-### 4. Rà soát Web & Quét mạng (Web Recon & Network Scanner)
+### 4. Rà soát Web, API/JWT/GraphQL & Quét mạng
 
 ```powershell
-# Trinh sát thụ động Web (Security Headers, TLS, CORS, rò rỉ endpoint)
-python web-app-scanner\scripts\web_recon.py https://example.com --out output\web-recon
+# Trinh sát thụ động hoặc kiểm thử chủ động không phá hủy (--active --authorized)
+python web-app-scanner\scripts\web_recon.py https://example.com --active --crawl 1 --authorized --out output\web-recon
+
+# Audit mã nguồn trước khi deploy (secret yếu, sourcemap lộ, default admin, XSS sink)
+python web-app-scanner\scripts\deploy_audit.py C:\path\to\webapp --out output\deploy-audit
+
+# Kiểm thử bảo mật REST API, OpenAPI/Swagger, GraphQL Introspection & JWT
+python api-security-tester\scripts\test_api_security.py --jwt "<JWT_TOKEN>" --out output\api-jwt
+python api-security-tester\scripts\test_api_security.py --openapi openapi.json --out output\api-spec
+python api-security-tester\scripts\test_api_security.py https://api.example.com --active --authorized --out output\api
+
+# Kiểm thử phân quyền đối tượng (IDOR/BOLA) & Race Condition có ủy quyền
+python web-logic-auditor\scripts\authz_diff.py --url "https://app.example.com/api/orders/1001" --auth-a "Authorization: Bearer A" --auth-b "Authorization: Bearer B" --authorized
+python web-logic-auditor\scripts\race_probe.py --url "https://app.example.com/api/redeem" --method POST --data "code=TEST" -n 15 --authorized --allow-write
 
 # Kiểm tra SQLi có kiểm soát trên tham số (yêu cầu cờ --authorized)
 python web-app-scanner\scripts\sqli_test.py "https://example.com/item?id=1" --authorized
@@ -186,17 +203,5 @@ Issue, tài liệu, test, workflow phòng thủ và cải tiến khả năng tư
 5. Mở pull request, mô tả mục tiêu, phạm vi ủy quyền giả định và bằng chứng kiểm thử.
 
 Bạn có thể [mở issue](https://github.com/ptn1411/skill/issues) để báo lỗi, đề xuất tính năng hoặc thảo luận trước một thay đổi lớn.
-
-## Ủng hộ dự án
-
-Nếu dự án giúp ích cho công việc nghiên cứu hoặc phòng thủ của bạn, bạn có thể ủng hộ để duy trì tài liệu, test và các workflow mới. Mọi khoản đóng góp đều hoàn toàn tự nguyện.
-
-- Ngân hàng: **TPBank**
-- Chủ tài khoản: **PHAM THANH NAM**
-- Số tài khoản: **69238686888**
-
-<p align="center">
-  <img src="./qr-sepay.png" alt="QR ủng hộ dự án qua SePay và TPBank" width="380">
-</p>
 
 Cảm ơn bạn đã sử dụng, phản hồi và đóng góp cho dự án.
